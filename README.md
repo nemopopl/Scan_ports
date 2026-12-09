@@ -4,8 +4,7 @@
 
 ## Демонстрация
 
-Откройте PowerShell в папке проекта. На компьютере Егора проверена команда
-
+Откройте PowerShell в папке проекта. 
 ```powershell
 uv run --offline --no-project python scanner.py --demo --output report.txt
 ```
