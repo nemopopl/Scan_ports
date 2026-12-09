@@ -5,6 +5,7 @@ from collections import Counter
 from contextlib import ExitStack
 from datetime import datetime
 import errno
+import math
 import os
 from pathlib import Path
 import re
@@ -37,6 +38,7 @@ def parse_args():
     parser.add_argument("target", metavar="ЦЕЛЬ", nargs="?", help="IP-адрес или имя одного узла")
     parser.add_argument("--ports", metavar="ПОРТЫ", type=parse_ports, help="один порт или диапазон включительно")
     parser.add_argument("--timeout", metavar="СЕК", type=float, default=4.0, help="ожидание ответа на порт, по умолчанию 4 секунды")
+    parser.add_argument("--max-time", metavar="СЕК", type=float, default=60.0, help="общее время на TCP-подключения, по умолчанию 60 секунд")
     parser.add_argument("--output", metavar="ФАЙЛ", type=Path, help="сохранить копию отчёта в UTF-8")
     parser.add_argument("--demo", action="store_true", help="проверить два контрольных порта на этом компьютере")
     args = parser.parse_args()
@@ -46,6 +48,8 @@ def parse_args():
         parser.error("укажите цель и --ports либо запустите --demo")
     if not 0 < args.timeout <= 300:
         parser.error("--timeout должен быть больше нуля и не превышать 300 секунд")
+    if not math.isfinite(args.max_time) or args.max_time <= 0:
+        parser.error("--max-time должен быть конечным положительным числом")
     return args
 
 
@@ -90,14 +94,14 @@ def demo_ports(stack):
     return expected
 
 
-def build_report(target, ip, results, timeout, expected, started):
+def build_report(target, ip, results, timeout, expected, started, remaining_ports=0):
     counts = Counter(results.values())
     lines = [
         "Мини-сканер открытых портов | Отчёт",
         datetime.now().astimezone().strftime("%d.%m.%Y %H:%M:%S %z"),
         f"Цель  {target}    IP  {ip}    Тайм-аут на порт  {timeout:g} с",
         "",
-        f"{'Порт':<7} {'Протокол':<10} {'Статус':<13} Служба",
+        f"{'Порт':<7} {'Протокол':<10} {'Статус':<13} Служба (по номеру порта)",
         "-" * 48,
     ]
     for port, status in results.items():
@@ -113,8 +117,10 @@ def build_report(target, ip, results, timeout, expected, started):
         lines.append("Ответ за отведённое время не получен. Возможны фильтрация или задержка сети.")
     if counts[NETWORK_ERROR]:
         lines.append("Ошибка сети означает, что определить состояние порта не удалось.")
+    if remaining_ports:
+        lines.append(f"Истёк общий лимит времени. Портов без результата  {remaining_ports}")
     if expected:
-        matches = sum(results[port] == status for port, status in expected.items())
+        matches = sum(results.get(port) == status for port, status in expected.items())
         controls = ", ".join(f"{port} — {status}" for port, status in expected.items())
         lines.extend([
             "",
@@ -150,9 +156,30 @@ def main():
             except (socket.gaierror, UnicodeError) as exc:
                 print(f"Не удалось определить IP-адрес для {target!r}. {exc}", file=sys.stderr)
                 return 1
+            numeric = socket.NI_NUMERICHOST | socket.NI_NUMERICSERV
+            addresses = dict.fromkeys(
+                socket.getnameinfo(record[4], numeric)[0] for record in records
+            )
+            if not addresses:
+                print("У цели нет доступных TCP-адресов.", file=sys.stderr)
+                return 1
+            if len(addresses) > 1:
+                print(f"У {target!r} несколько IP. Укажите один из адресов явно: {', '.join(addresses)}", file=sys.stderr)
+                return 1
             family, _, _, _, address = records[0]
-            results = {port: check_port(family, address, port, args.timeout) for port in ports}
-        report = build_report(target, address[0], results, args.timeout, expected, started)
+            deadline = time.monotonic() + args.max_time
+            results = {}
+            for port in ports:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                status = check_port(family, address, port, min(args.timeout, remaining))
+                # Для этого порта не хватило времени на полный тайм-аут.
+                if status == NO_REPLY and remaining < args.timeout and time.monotonic() >= deadline:
+                    break
+                results[port] = status
+        remaining_ports = len(ports) - len(results)
+        report = build_report(target, next(iter(addresses)), results, args.timeout, expected, started, remaining_ports)
         print(report, end="")
         if args.output is not None:
             try:
@@ -166,6 +193,12 @@ def main():
     except KeyboardInterrupt:
         print("Проверка прервана.", file=sys.stderr)
         return 130
+    if remaining_ports:
+        print("Проверка завершена частично по лимиту времени.", file=sys.stderr)
+        return 1
+    if all(status == NETWORK_ERROR for status in results.values()):
+        print("Не удалось определить состояние портов из-за ошибок сети.", file=sys.stderr)
+        return 1
     if expected and results != expected:
         return 1
     return 0
